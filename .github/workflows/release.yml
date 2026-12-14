@@ -12,12 +12,12 @@
 #   3. workflow_dispatch：手动重跑；带 dry_run 输入时只做检查，不编译不发布
 #
 # 版本号以 tag 为准：编译前用源码仓库的 .github/scripts/set-version.mjs 写进各端的清单文件（不提交）。
-# Android 的 versionCode 由版本号算出（0.4.3 → 40399，见 android/app/build.gradle.kts）。
+# Android 的 versionCode 由版本号算出（0.4.3 → 40399，见 apps/android/app/build.gradle.kts）。
 #
 # 自动更新：发布的客户端都编译进 SAKERDESK_UPDATE_REPO = 这个仓库（${{ github.repository }}），
 # 从它的 Releases 检查更新：正式版通道只看正式发布的版本，预发布版通道也看 Pre-release。
 # 客户端按下面的文件名找本平台的安装包，用 GitHub 记下的 SHA-256（没有时用 SHA256SUMS.txt）校验，
-# 所以改文件名时要一起改客户端（client/src-tauri/src/update/、android/.../core/Update.kt、ios/SakerDesk/Core/Updater.swift）。
+# 所以改文件名时要一起改客户端（apps/desktop/src-tauri/src/update/、apps/android/.../core/Update.kt、apps/ios/SakerDesk/Core/Updater.swift）。
 # Android 的自动更新要求每次用同一个密钥签名（配置下面的 ANDROID_KEYSTORE_*），否则系统装不上。
 #
 # 需要在仓库 Settings → Secrets and variables → Actions 里配置：
@@ -48,8 +48,8 @@
 #   SHA256SUMS.txt
 #
 # Docker 镜像（linux/amd64 + linux/arm64）推到这个仓库的 GitHub Container Registry，显示在仓库首页右侧的 Packages 里：
-#   ghcr.io/<owner>/sakerdesk-server       中转服务器（源码仓库的 server/Dockerfile）
-#   ghcr.io/<owner>/sakerdesk-web          网页控制台（源码仓库的 web/Dockerfile）
+#   ghcr.io/<owner>/sakerdesk-server       中转服务器（源码仓库的 services/relay/Dockerfile）
+#   ghcr.io/<owner>/sakerdesk-web          网页控制台（源码仓库的 apps/web/Dockerfile）
 # 标签：每个版本都打 V（如 0.4.3）；正式版另外更新 X.Y（如 0.4）和 latest。
 # 每个平台在原生机器上编译（不用 QEMU 模拟），先只按摘要推送、不打标签；所有平台都编译成功后，在 Publish 里公开 Release 之前
 # 合成多平台镜像、打上标签。用的是 GITHUB_TOKEN，不用另外配置 Secret。
@@ -152,7 +152,7 @@ jobs:
             echo "::error::No version to release: pass version/ref to the dispatch, or push a tag."
             exit 1
           fi
-          # 只认 X.Y.Z 和 X.Y.Z-rc.N：Android 的 versionCode 按这个规则算（android/app/build.gradle.kts）
+          # 只认 X.Y.Z 和 X.Y.Z-rc.N：Android 的 versionCode 按这个规则算（apps/android/app/build.gradle.kts）
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
             echo "::error::Version $version is not X.Y.Z or X.Y.Z-rc.N (e.g. 0.4.3, 0.4.3-rc.1)"
             exit 1
@@ -262,16 +262,16 @@ jobs:
           path: source
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 client/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
       # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1
@@ -292,9 +292,9 @@ jobs:
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
       # 打包之前 tauri build 会下载手柄驱动 usbip-win2 的安装程序、核对 SHA-256，打进安装包（tauri.windows.conf.json 的
-      # beforeBundleCommand，见 client/src-tauri/windows/usbip/README.md）；CI 里下载不了就失败
+      # beforeBundleCommand，见 apps/desktop/src-tauri/windows/usbip/README.md）；CI 里下载不了就失败
       - name: Build
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: |
           pnpm install --frozen-lockfile
           pnpm run tauri build
@@ -302,7 +302,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/client/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/SakerDesk_${VERSION}_windows-x64-setup.exe"
+          cp source/apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/SakerDesk_${VERSION}_windows-x64-setup.exe"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -353,16 +353,16 @@ jobs:
           path: source
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 client/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
       # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1
@@ -374,7 +374,7 @@ jobs:
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
       - name: Build
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: |
           pnpm install --frozen-lockfile
           pnpm run tauri build
@@ -382,7 +382,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/client/src-tauri/target/release/bundle/deb/*.deb "dist/SakerDesk_${VERSION}_linux-${{ matrix.arch }}.deb"
+          cp source/apps/desktop/src-tauri/target/release/bundle/deb/*.deb "dist/SakerDesk_${VERSION}_linux-${{ matrix.arch }}.deb"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -430,16 +430,16 @@ jobs:
           xcodebuild -version
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 client/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
       # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1
@@ -453,7 +453,7 @@ jobs:
 
       # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
       - name: Build
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: |
           pnpm install --frozen-lockfile
           pnpm run tauri build --target ${{ matrix.target }}
@@ -461,7 +461,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/client/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/SakerDesk_${VERSION}_macos-${{ matrix.arch }}.dmg"
+          cp source/apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/SakerDesk_${VERSION}_macos-${{ matrix.arch }}.dmg"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -514,24 +514,24 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 client/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
-      # 远程终端的页面用 client/node_modules 里的 xterm.js（和桌面控制台同一个版本，见 app/build.gradle.kts 的 terminalAssets）：
+      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（和桌面控制台同一个版本，见 app/build.gradle.kts 的 terminalAssets）：
       # 只要运行时的依赖
       - name: xterm.js
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
 
       - name: Signing key
@@ -546,7 +546,7 @@ jobs:
           fi
 
       - name: Build
-        working-directory: source/android
+        working-directory: source/apps/android
         env:
           SAKERDESK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           SAKERDESK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -558,7 +558,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/android/app/build/outputs/apk/release/*.apk "dist/SakerDesk_${VERSION}_android.apk"
+          cp source/apps/android/app/build/outputs/apk/release/*.apk "dist/SakerDesk_${VERSION}_android.apk"
           rm -f "$RUNNER_TEMP/release.jks"
           ls -l dist
 
@@ -609,32 +609,32 @@ jobs:
         run: brew install xcodegen
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 client/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
-      # 远程终端的页面用 client/node_modules 里的 xterm.js（见 ios/scripts/terminal-page.sh）：只要运行时的依赖
+      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（见 apps/ios/scripts/terminal-page.sh）：只要运行时的依赖
       - name: xterm.js
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
 
       # 单元测试（模拟器）：发布前先过一遍
       # 镜像里没有 iOS 模拟器运行时时先下一个；还是不行就跳过（不挡发布）：
-      # 本地跑：bash ios/scripts/run-tests.sh
+      # 本地跑：bash apps/ios/scripts/run-tests.sh
       - name: Test
         run: |
           set -euo pipefail
-          cd source/ios
+          cd source/apps/ios
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           xcodegen generate >/dev/null
           find_sim() {
@@ -664,12 +664,12 @@ jobs:
 
       # 不设 TEAM_ID：ad-hoc 签名、带 App Group 权限的 IPA，安装前要重新签名（见 docs/ios.md）
       - name: Build
-        run: source/ios/scripts/build-ipa.sh
+        run: source/apps/ios/scripts/build-ipa.sh
 
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/ios/build/SakerDesk.ipa "dist/SakerDesk_${VERSION}_ios-unsigned.ipa"
+          cp source/apps/ios/build/SakerDesk.ipa "dist/SakerDesk_${VERSION}_ios-unsigned.ipa"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
@@ -795,13 +795,25 @@ jobs:
     if: ${{ !inputs.dry_run }}
     strategy:
       fail-fast: false
+      # image 决定镜像名和摘要 artifact 的名字（sakerdesk-server / sakerdesk-web），dockerfile 是它在源码仓库里的路径：
+      # 目录调整过之后这两个不再是同一个值，所以用显式的 include 而不是两个维度的笛卡尔积
       matrix:
-        image: [server, web]
-        arch: [amd64, arm64]
         include:
-          - arch: amd64
+          - image: server
+            dockerfile: services/relay/Dockerfile
+            arch: amd64
             runner: ubuntu-24.04
-          - arch: arm64
+          - image: server
+            dockerfile: services/relay/Dockerfile
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - image: web
+            dockerfile: apps/web/Dockerfile
+            arch: amd64
+            runner: ubuntu-24.04
+          - image: web
+            dockerfile: apps/web/Dockerfile
+            arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -826,7 +838,7 @@ jobs:
         with:
           node-version: 24
 
-      # 网页控制台菜单里显示的版本号（web/Cargo.toml），和其它各端一样以 tag 为准
+      # 网页控制台菜单里显示的版本号（apps/web/Cargo.toml），和其它各端一样以 tag 为准
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
@@ -838,7 +850,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # 构建上下文是源码仓库的根目录，和源码里的 docker-compose.yml / web/docker-compose.yml 一样。
+      # 构建上下文是源码仓库的根目录，和源码里的 docker-compose.yml / apps/web/docker-compose.yml 一样。
       # org.opencontainers.image.source 把包关联到源码仓库（从 workflow 推送时 GitHub 也会自动关联）
       #
       # 这里用 buildx 命令行而不是 build-push-action：要重试。第一次推送会创建 GHCR 的包，
@@ -853,7 +865,7 @@ jobs:
             rm -f "$metadata"
             if docker buildx build \
               --platform "linux/${{ matrix.arch }}" \
-              --file "source/${{ matrix.image }}/Dockerfile" \
+              --file "source/${{ matrix.dockerfile }}" \
               --label "org.opencontainers.image.title=sakerdesk-${{ matrix.image }}" \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.version=$VERSION" \
