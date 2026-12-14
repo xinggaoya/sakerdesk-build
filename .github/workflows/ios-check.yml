@@ -62,25 +62,25 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      # 远程终端的页面用 client/node_modules 里的 xterm.js（见 ios/scripts/terminal-page.sh）
+      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（见 apps/ios/scripts/terminal-page.sh）
       - uses: actions/setup-node@v6
         with:
           node-version: 24
 
       - uses: pnpm/action-setup@v6
         with:
-          package_json_file: source/client/package.json
+          package_json_file: source/apps/desktop/package.json
           cache: true
-          cache_dependency_path: source/client/pnpm-lock.yaml
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       - name: xterm.js
-        working-directory: source/client
+        working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
 
       - name: Test
         run: |
           set -euo pipefail
-          cd source/ios
+          cd source/apps/ios
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
           xcodegen generate >/dev/null
           find_sim() {
