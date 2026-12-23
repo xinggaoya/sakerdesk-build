@@ -451,12 +451,63 @@ jobs:
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
 
+      # 用固定的自签名代码签名证书签名 App：TCC 权限绑定到证书（而不是每次构建
+      # 都会变的 ad-hoc cdhash），后续更新不再要求重新授权。证书密钥长期保存
+      # 在构建仓库的 secrets 里，不能换成临时/轮换的 ad-hoc 构建。
+      - name: Import code signing certificate
+        env:
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_SIGNING_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_SIGNING_CERTIFICATE" ] || [ -z "$MACOS_SIGNING_CERTIFICATE_PASSWORD" ] || [ -z "$KEYCHAIN_PASSWORD" ]; then
+            echo "::error::MACOS_SIGNING_* secrets are required for a release build"
+            exit 1
+          fi
+          P12="$RUNNER_TEMP/sakerdesk-signing.p12"
+          printf '%s' "$MACOS_SIGNING_CERTIFICATE" | base64 --decode > "$P12"
+          PASSWORD=$(printf '%s' "$MACOS_SIGNING_CERTIFICATE_PASSWORD" | tr -d '\r\n')
+          security delete-keychain build.keychain 2>/dev/null || true
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security list-keychains -d user -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -t 3600 -u build.keychain
+          security import "$P12" -k build.keychain -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          rm -f "$P12"
+          IDENTITY=$(security find-identity -p codesigning build.keychain | awk '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::The macOS signing certificate did not import"
+            exit 1
+          fi
+          echo "Using macOS signing identity $IDENTITY"
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
       # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
       - name: Build
         working-directory: source/apps/desktop
         run: |
           pnpm install --frozen-lockfile
           pnpm run tauri build --target ${{ matrix.target }}
+
+      - name: Verify code signature
+        run: |
+          APP=$(find "source/apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 3 -name SakerDesk.app -type d | head -1)
+          if [ -z "$APP" ]; then
+            echo "::error::Tauri produced no SakerDesk.app to verify"
+            exit 1
+          fi
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          REQ=$(/usr/bin/codesign -d -r- "$APP" 2>&1)
+          echo "$REQ"
+          case "$REQ" in
+            *certificate*) ;;
+            *)
+              echo "::error::SakerDesk.app is not signed with the stable certificate identity"
+              exit 1
+              ;;
+          esac
 
       - name: Collect
         run: |
