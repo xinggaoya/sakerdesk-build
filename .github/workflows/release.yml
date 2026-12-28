@@ -393,28 +393,28 @@ jobs:
 
   macos:
     name: macOS ${{ matrix.arch }}
-    # macOS 的 runner 少（而且贵）：等别的平台跑完再来，别和它们抢名额
-    # （抢不到时 GitHub 会把这个 job 直接取消，不是排队等）
-    #
-    # 也等 iOS 跑完：两个 job 用的是同一个 `xcode-27` 池，同时只占一个才抢得到
-    # （2026-12-28 的 0.30.0 构建里，iOS 占着 runner 时 macOS 排队 15 分钟就被取消，
-    # 两次派发各挂掉一个架构）。iOS 失败也要跑 macOS，所以这里用 always()，
-    # 只要求 prepare 成功（版本号在它的输出里）。
-    needs: [prepare, windows, linux, android, server-linux, server-windows, docker, ios]
-    if: ${{ always() && !inputs.dry_run && needs.prepare.result == 'success' }}
+    # 桌面端的 macOS 构建用标准托管 runner（macos-15 / macos-15-intel），不用 xcode-27：
+    # xcode-27 是 beta 镜像，池子小，一次发布要连着跑两个架构再加 iOS 时抢不到名额，
+    # GitHub 会把排队的 job 直接取消而不是让它等（2026-12-28 的 0.30.0 构建连挂三轮，
+    # 每一轮都挂掉一个架构）。桌面端只需要普通的 macOS SDK（Xcode 16.4 及以上都够），
+    # 真正需要 Xcode 27 的是 iOS 那个 job，它还留在 xcode-27 上。
+    needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
+    if: ${{ !inputs.dry_run }}
     strategy:
       fail-fast: false
-      # macOS 的 runner 名额有限：两个架构一个一个来
+      # 两个架构一个一个来：Intel 的 runner 比 Apple 芯片的少
       max-parallel: 1
       matrix:
         include:
           - arch: arm64
             target: aarch64-apple-darwin
+            os: macos-15
           - arch: x64
             target: x86_64-apple-darwin
-    # Xcode 27 只有 Apple 芯片的机器：Intel 版在上面交叉编译。Xcode 27 的 SDK 仍然能编 x86_64（部署目标低于
-    # macOS 27 即可，这里是 13）；C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
-    runs-on: xcode-27
+            os: macos-15-intel
+    # macos-15 是 Apple 芯片的机器，macos-15-intel 是 Intel 的（x64 目标在上面原生编译，
+    # 不用交叉编译了）。C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -429,9 +429,14 @@ jobs:
           persist-credentials: false
           path: source
 
+      # 用镜像上最新的 Xcode：xcode-27 镜像上是 27.x，macos-15 镜像上是 26.x（默认 16.4）。
+      # 挑不到就用镜像的默认 Xcode（/Applications/Xcode.app）
       - name: Select Xcode
         run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$XCODE" ]; then
+            sudo xcode-select -s "$XCODE"
+          fi
           xcodebuild -version
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
