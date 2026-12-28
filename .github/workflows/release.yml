@@ -631,62 +631,59 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存.js（见 apps/ios/scripts/terminal-page.sh）：只要运行时的依赖
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: source/apps/desktop/package.json
+          cache: true
+          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
+
+      - name: Set version
+        run: node source/.github/scripts/set-version.mjs "$VERSION"
+
+      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（和桌面控制台同一个版本，见 app/build.gradle.kts 的 terminalAssets）：
+      # 只要运行时的依赖
       - name: xterm.js
         working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
 
-      # 单元测试（模拟器）：发布前先过一遍
-      # 镜像里没有 iOS 模拟器运行时时先下一个；还是不行就跳过（不挡发布）：
-      # 本地跑：bash apps/ios/scripts/run-tests.sh
-      - name: Test
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          set -euo pipefail
-          cd source/apps/ios
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-          xcodegen generate >/dev/null
-          find_sim() {
-            xcrun simctl list devices available --json | python3 -c "import json,sys;d=json.load(sys.stdin).get('devices',{});print(next((x['name'] for k,v in d.items() if 'iOS' in k for x in v if x.get('isAvailable')),''))"
-          }
-          SIM="$(find_sim)"
-          if [ -z "$SIM" ]; then
-            echo "这个镜像没有 iOS 模拟器运行时，试着下一个"
-            xcodebuild -downloadPlatform iOS || true
-            SIM="$(find_sim)"
-          fi
-          if [ -z "$SIM" ]; then
-            echo "提示：没有 iOS 模拟器，跳过单元测试"
-            exit 0
-          fi
-          echo "simulator: $SIM"
-          LOG=$(mktemp)
-          xcodebuild test -project SakerDesk.xcodeproj -scheme SakerDesk -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,name=$SIM" -derivedDataPath build/dd-test \
-            2>&1 | tee "$LOG" | grep -E "error:|TEST (SUCCEEDED|FAILED)" || true
-          # 失败了就把完整日志打出来：上面那行 grep 只留下「TEST FAILED」，看不出是哪个用例
-          if ! grep -q "TEST SUCCEEDED" "$LOG"; then
-            echo "---- xcodebuild 的完整输出 ----"
-            cat "$LOG"
-            exit 1
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "SAKERDESK_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 is not set: the APK is signed with a throwaway debug key and can't be installed over earlier releases"
           fi
 
-      # 不设 TEAM_ID：ad-hoc 签名、带 App Group 权限的 IPA，安装前要重新签名（见 docs/ios.md）
       - name: Build
-        run: source/apps/ios/scripts/build-ipa.sh
+        working-directory: source/apps/android
+        env:
+          SAKERDESK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SAKERDESK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SAKERDESK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # Kotlin 在 Gradle 进程里编译：不另开 Kotlin 守护进程（CI 只构建一次，用不上），也就没有它启动时的误报
+        # “e: The daemon has terminated unexpectedly ... Kotlin compile daemon is ready”
+        run: ./gradlew assembleRelease -Pkotlin.compiler.execution.strategy=in-process
 
       - name: Collect
         run: |
           mkdir -p dist
-          cp source/apps/ios/build/SakerDesk.ipa "dist/SakerDesk_${VERSION}_ios-unsigned.ipa"
+          cp source/apps/android/app/build/outputs/apk/release/*.apk "dist/SakerDesk_${VERSION}_android.apk"
+          rm -f "$RUNNER_TEMP/release.jks"
           ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ios
+          name: android
           path: dist/*
           if-no-files-found: error
-
-  # ───────────── 中转服务器 ─────────────
 
   server-linux:
     name: Server linux-${{ matrix.arch }}
