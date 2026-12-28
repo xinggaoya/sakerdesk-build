@@ -395,11 +395,16 @@ jobs:
     name: macOS ${{ matrix.arch }}
     # macOS 的 runner 少（而且贵）：等别的平台跑完再来，别和它们抢名额
     # （抢不到时 GitHub 会把这个 job 直接取消，不是排队等）
-    needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
-    if: ${{ !inputs.dry_run }}
+    #
+    # 也等 iOS 跑完：两个 job 用的是同一个 `xcode-27` 池，同时只占一个才抢得到
+    # （2026-12-28 的 0.30.0 构建里，iOS 占着 runner 时 macOS 排队 15 分钟就被取消，
+    # 两次派发各挂掉一个架构）。iOS 失败也要跑 macOS，所以这里用 always()，
+    # 只要求 prepare 成功（版本号在它的输出里）。
+    needs: [prepare, windows, linux, android, server-linux, server-windows, docker, ios]
+    if: ${{ always() && !inputs.dry_run && needs.prepare.result == 'success' }}
     strategy:
       fail-fast: false
-      # macOS 的 runner 名额有限：两个架构一个一个来（加上 iOS，最多同时占两个）
+      # macOS 的 runner 名额有限：两个架构一个一个来
       max-parallel: 1
       matrix:
         include:
