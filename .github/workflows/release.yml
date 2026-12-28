@@ -397,13 +397,14 @@ jobs:
     #
     # macOS 的 runner 现在很难抢到：排队超过 15 分钟还没拿到机器的 job 会被 GitHub 直接取消
     # （2026-12-28 的 0.30.0 构建连挂五轮都是这个原因）。一次发布只占一个 job 才有机会。
-    # 这一台是 Apple 芯片的机器（macos-26，最新的 GA 镜像，Xcode 26.6 带 iOS 26 SDK）：
+    # 这一台是 Apple 芯片的机器（macos-15，Xcode 26.3 带 iOS 26 SDK）：
     #   - 桌面端 arm64 原生编译，x64 交叉编译（和 0.29.0 之前一样）
     #   - iOS 的真机和模拟器都是 arm64，原生
     # 别的平台失败了也要跑，否则看不到这个 job 自己的错误
-    needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
+    # 只等 prepare：一开始就排队抢 runner，别等别的平台跑完（15 分钟的等待上限从排队开始算）
+    needs: [prepare]
     if: ${{ always() && !inputs.dry_run && needs.prepare.result == 'success' }}
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 180
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
@@ -418,7 +419,7 @@ jobs:
           persist-credentials: false
           path: source
 
-      # 用镜像上最新的 Xcode：xcode-27 镜像上是 27.x，macos-15 镜像上是 26.x（默认 16.4）。
+      # 用镜像上最新的 Xcode：macos-15 镜像上是 26.x（默认 16.4）。
       # 挑不到就用镜像的默认 Xcode（/Applications/Xcode.app）
       - name: Select Xcode
         run: |
