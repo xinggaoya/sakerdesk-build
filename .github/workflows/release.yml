@@ -392,30 +392,19 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS ${{ matrix.arch }}
-    # 桌面端的 macOS 构建用标准托管 runner（macos-15 / macos-15-intel），不用 xcode-27：
-    # xcode-27 是 beta 镜像，池子小，一次发布要连着跑两个架构再加 iOS 时抢不到名额，
-    # GitHub 会把排队的 job 直接取消而不是让它等（2026-12-28 的 0.30.0 构建连挂三轮，
-    # 每一轮都挂掉一个架构）。桌面端只需要普通的 macOS SDK（Xcode 16.4 及以上都够），
-    # 真正需要 Xcode 27 的是 iOS 那个 job，它还留在 xcode-27 上。
+    name: macOS desktop
+    # 两个架构都在这一台机器上编（x64 原生 + arm64 交叉编译），一次发布只占一个 macOS runner。
+    #
+    # macOS 的 runner 容量紧（GitHub 也在提示 macOS arm64 排队时间长），一次发布同时占两个
+    # macOS job 时，另一个等不到 runner 会被直接取消而不是让它等
+    # （2026-12-28 的 0.30.0 构建连挂三轮，每一轮都挂掉一个）。
+    # 这里用 Intel 的 runner：它和 iOS 那个 job 的 xcode-27（Apple 芯片）不是一个池子，
+    # 两个 job 各占各的。桌面端只需要普通的 macOS SDK（Xcode 16.4 及以上都够），
+    # 真正需要 Xcode 27 的是 iOS 那个 job。
     needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
     if: ${{ !inputs.dry_run }}
-    strategy:
-      fail-fast: false
-      # 两个架构一个一个来：Intel 的 runner 比 Apple 芯片的少
-      max-parallel: 1
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            os: macos-15
-          - arch: x64
-            target: x86_64-apple-darwin
-            os: macos-15-intel
-    # macos-15 是 Apple 芯片的机器，macos-15-intel 是 Intel 的（x64 目标在上面原生编译，
-    # 不用交叉编译了）。C 依赖由 cc / cmake 按 --target 编（cmake-rs 会设 CMAKE_OSX_ARCHITECTURES）
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    runs-on: macos-15-intel
+    timeout-minutes: 150
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -452,11 +441,12 @@ jobs:
           cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
-      # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1
+      # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1。
+      # 两个架构的 target 都装上：x64 原生编，arm64 交叉编译
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
@@ -494,41 +484,52 @@ jobs:
           echo "Using macOS signing identity $IDENTITY"
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
+      # 前端的依赖只装一次，两个架构共用
+      - name: Install dependencies
+        working-directory: source/apps/desktop
+        run: pnpm install --frozen-lockfile
+
+      # 两个架构依次编（x64 原生、arm64 交叉编译），编完各自验签名、各自收集 dmg。
       # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
       - name: Build
-        working-directory: source/apps/desktop
         run: |
-          pnpm install --frozen-lockfile
-          pnpm run tauri build --target ${{ matrix.target }}
-
-      - name: Verify code signature
-        run: |
-          APP=$(find "source/apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle" -maxdepth 3 -name SakerDesk.app -type d | head -1)
-          if [ -z "$APP" ]; then
-            echo "::error::Tauri produced no SakerDesk.app to verify"
-            exit 1
-          fi
-          /usr/bin/codesign --verify --deep --strict "$APP"
-          REQ=$(/usr/bin/codesign -d -r- "$APP" 2>&1)
-          echo "$REQ"
-          case "$REQ" in
-            *certificate*) ;;
-            *)
-              echo "::error::SakerDesk.app is not signed with the stable certificate identity"
+          set -euo pipefail
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
+            echo "::group::building $target"
+            (cd source/apps/desktop && pnpm run tauri build --target "$target")
+            echo "::endgroup::"
+            APP=$(find "source/apps/desktop/src-tauri/target/$target/release/bundle" -maxdepth 3 -name SakerDesk.app -type d -print -quit)
+            if [ -z "$APP" ]; then
+              echo "::error::Tauri produced no SakerDesk.app to verify ($target)"
               exit 1
-              ;;
-          esac
-
-      - name: Collect
-        run: |
-          mkdir -p dist
-          cp source/apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg "dist/SakerDesk_${VERSION}_macos-${{ matrix.arch }}.dmg"
-          ls -l dist
+            fi
+            /usr/bin/codesign --verify --deep --strict "$APP"
+            REQ=$(/usr/bin/codesign -d -r- "$APP" 2>&1)
+            echo "$REQ"
+            case "$REQ" in
+              *certificate*) ;;
+              *)
+                echo "::error::SakerDesk.app ($target) is not signed with the stable certificate identity"
+                exit 1
+                ;;
+            esac
+            mkdir -p "dist/$arch"
+            cp source/apps/desktop/src-tauri/target/$target/release/bundle/dmg/*.dmg "dist/$arch/SakerDesk_${VERSION}_macos-$arch.dmg"
+            ls -l "dist/$arch"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
-          name: macos-${{ matrix.arch }}
-          path: dist/*
+          name: macos-arm64
+          path: dist/arm64/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-x64
+          path: dist/x64/*
           if-no-files-found: error
 
   # ───────────── 手机 ─────────────
