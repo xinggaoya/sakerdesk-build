@@ -632,14 +632,17 @@ jobs:
 
   ios:
     name: iOS
-    # 等别的平台跑完（macOS 的 runner 名额有限），但不依赖 macOS 那个 job：它的两个架构
-    # 已经串行了，两个并行正好是同时最多两个 macOS job
+    # 等别的平台跑完（macOS 的 runner 名额有限），但不依赖 macOS 那个 job：两个 job 用的是
+    # 不同的镜像（这里 macos-26 是 Apple 芯片的，桌面端那个是 Intel 的）
     # 前面的平台失败了也要跑，否则看不到 iOS 自己的错误
     needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
     if: ${{ always() && !inputs.dry_run }}
-    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），macos-15 默认的 Xcode 16.4 编不过；和开发时一样用 Xcode 27
-    runs-on: xcode-27
-    timeout-minutes: 60
+    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），Xcode 16.4（iOS 18 SDK）编不过，
+    # 要 iOS 26 的 SDK。macos-26 镜像上 newest 的 Xcode 是 26.6（带 iOS 26 SDK），
+    # 不用 xcode-27 那个 beta 镜像：它的 runner 少，抢不到名额时 job 会被直接取消
+    # （2026-12-28 的 0.30.0 构建连挂四轮都是这个原因）
+    runs-on: macos-26
+    timeout-minutes: 90
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -653,9 +656,13 @@ jobs:
           persist-credentials: false
           path: source
 
+      # 用镜像上最新的 Xcode（macos-26 上是 26.6）；挑不到就用镜像的默认 Xcode
       - name: Select Xcode
         run: |
-          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$XCODE" ]; then
+            sudo xcode-select -s "$XCODE"
+          fi
           xcodebuild -version
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
