@@ -392,19 +392,19 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS desktop
-    # 两个架构都在这一台机器上编（x64 原生 + arm64 交叉编译），一次发布只占一个 macOS runner。
+    name: macOS and iOS
+    # 桌面端（两个架构）和 iOS 全在这一个 job 里编，整个发布只占一个 macOS runner。
     #
-    # macOS 的 runner 容量紧（GitHub 也在提示 macOS arm64 排队时间长），一次发布同时占两个
-    # macOS job 时，另一个等不到 runner 会被直接取消而不是让它等
-    # （2026-12-28 的 0.30.0 构建连挂三轮，每一轮都挂掉一个）。
-    # 这里用 Intel 的 runner：它和 iOS 那个 job 的 xcode-27（Apple 芯片）不是一个池子，
-    # 两个 job 各占各的。桌面端只需要普通的 macOS SDK（Xcode 16.4 及以上都够），
-    # 真正需要 Xcode 27 的是 iOS 那个 job。
+    # macOS 的 runner 现在很难抢到：排队超过 15 分钟还没拿到机器的 job 会被 GitHub 直接取消
+    # （2026-12-28 的 0.30.0 构建连挂五轮都是这个原因）。一次发布只占一个 job 才有机会。
+    # 这一台是 Apple 芯片的机器（macos-26，最新的 GA 镜像，Xcode 26.6 带 iOS 26 SDK）：
+    #   - 桌面端 arm64 原生编译，x64 交叉编译（和 0.29.0 之前一样）
+    #   - iOS 的真机和模拟器都是 arm64，原生
+    # 别的平台失败了也要跑，否则看不到这个 job 自己的错误
     needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
-    if: ${{ !inputs.dry_run }}
-    runs-on: macos-15-intel
-    timeout-minutes: 150
+    if: ${{ always() && !inputs.dry_run && needs.prepare.result == 'success' }}
+    runs-on: macos-26
+    timeout-minutes: 180
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
@@ -442,11 +442,11 @@ jobs:
 
       # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
       # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1。
-      # 两个架构的 target 都装上：x64 原生编，arm64 交叉编译
+      # 桌面端的两个架构（arm64 原生、x64 交叉编译）和 iOS 的真机与模拟器
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.99.1
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          targets: aarch64-apple-darwin, x86_64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
 
       - name: Set version
         run: node source/.github/scripts/set-version.mjs "$VERSION"
@@ -489,9 +489,9 @@ jobs:
         working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile
 
-      # 两个架构依次编（x64 原生、arm64 交叉编译），编完各自验签名、各自收集 dmg。
+      # 两个架构依次编（arm64 原生、x64 交叉编译），编完各自验签名、各自收集 dmg。
       # CI=true 时 Tauri 打 dmg 跳过 Finder 排版（CI 里没有图形会话）
-      - name: Build
+      - name: Build the desktop app
         run: |
           set -euo pipefail
           for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
@@ -530,6 +530,61 @@ jobs:
         with:
           name: macos-x64
           path: dist/x64/*
+          if-no-files-found: error
+
+      # ───────────── iOS（同一台机器上编） ─────────────
+      #
+      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（见 apps/ios/scripts/terminal-page.sh）：
+      # 上面装桌面端依赖时已经装上了（xterm.js 是运行时的依赖）
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Test
+        run: |
+          set -euo pipefail
+          cd source/apps/ios
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          xcodegen generate >/dev/null
+          find_sim() {
+            xcrun simctl list devices available --json | python3 -c "import json,sys;d=json.load(sys.stdin).get('devices',{});print(next((x['name'] for k,v in d.items() if 'iOS' in k for x in v if x.get('isAvailable')),''))"
+          }
+          SIM="$(find_sim)"
+          if [ -z "$SIM" ]; then
+            echo "这个镜像没有 iOS 模拟器运行时，试着下一个"
+            xcodebuild -downloadPlatform iOS || true
+            SIM="$(find_sim)"
+          fi
+          if [ -z "$SIM" ]; then
+            echo "提示：没有 iOS 模拟器，跳过单元测试"
+            exit 0
+          fi
+          echo "simulator: $SIM"
+          LOG=$(mktemp)
+          xcodebuild test -project SakerDesk.xcodeproj -scheme SakerDesk -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,name=$SIM" -derivedDataPath build/dd-test \
+            2>&1 | tee "$LOG" | grep -E "error:|TEST (SUCCEEDED|FAILED)" || true
+          # 失败了就把完整日志打出来：上面那行 grep 只留下「TEST FAILED」，看不出是哪个用例
+          if ! grep -q "TEST SUCCEEDED" "$LOG"; then
+            echo "---- xcodebuild 的完整输出 ----"
+            cat "$LOG"
+            exit 1
+          fi
+
+      # 不设 TEAM_ID：ad-hoc 签名、带 App Group 权限的 IPA，安装前要重新签名（见 docs/ios.md）
+      - name: Build the iOS app
+        run: source/apps/ios/scripts/build-ipa.sh
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp source/apps/ios/build/SakerDesk.ipa "dist/SakerDesk_${VERSION}_ios-unsigned.ipa"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: dist/SakerDesk_${VERSION}_ios-unsigned.ipa
           if-no-files-found: error
 
   # ───────────── 手机 ─────────────
@@ -576,123 +631,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: source/apps/desktop/package.json
-          cache: true
-          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
-
-      - name: Set version
-        run: node source/.github/scripts/set-version.mjs "$VERSION"
-
-      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（和桌面控制台同一个版本，见 app/build.gradle.kts 的 terminalAssets）：
-      # 只要运行时的依赖
-      - name: xterm.js
-        working-directory: source/apps/desktop
-        run: pnpm install --frozen-lockfile --prod --ignore-scripts
-
-      - name: Signing key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "SAKERDESK_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-          else
-            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 is not set: the APK is signed with a throwaway debug key and can't be installed over earlier releases"
-          fi
-
-      - name: Build
-        working-directory: source/apps/android
-        env:
-          SAKERDESK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          SAKERDESK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          SAKERDESK_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        # Kotlin 在 Gradle 进程里编译：不另开 Kotlin 守护进程（CI 只构建一次，用不上），也就没有它启动时的误报
-        # “e: The daemon has terminated unexpectedly ... Kotlin compile daemon is ready”
-        run: ./gradlew assembleRelease -Pkotlin.compiler.execution.strategy=in-process
-
-      - name: Collect
-        run: |
-          mkdir -p dist
-          cp source/apps/android/app/build/outputs/apk/release/*.apk "dist/SakerDesk_${VERSION}_android.apk"
-          rm -f "$RUNNER_TEMP/release.jks"
-          ls -l dist
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          path: dist/*
-          if-no-files-found: error
-
-  ios:
-    name: iOS
-    # 等别的平台跑完（macOS 的 runner 名额有限），但不依赖 macOS 那个 job：两个 job 用的是
-    # 不同的镜像（这里 macos-26 是 Apple 芯片的，桌面端那个是 Intel 的）
-    # 前面的平台失败了也要跑，否则看不到 iOS 自己的错误
-    needs: [prepare, windows, linux, android, server-linux, server-windows, docker]
-    if: ${{ always() && !inputs.dry_run }}
-    # 代码用到了新 SDK 的接口（如 allowBluetoothHFP），Xcode 16.4（iOS 18 SDK）编不过，
-    # 要 iOS 26 的 SDK。macos-26 镜像上 newest 的 Xcode 是 26.6（带 iOS 26 SDK），
-    # 不用 xcode-27 那个 beta 镜像：它的 runner 少，抢不到名额时 job 会被直接取消
-    # （2026-12-28 的 0.30.0 构建连挂四轮都是这个原因）
-    runs-on: macos-26
-    timeout-minutes: 90
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - name: Checkout the source
-        uses: actions/checkout@v6
-        with:
-          repository: ${{ vars.SAKERDESK_SOURCE_REPO }}
-          ref: ${{ needs.prepare.outputs.ref }}
-          ssh-key: ${{ secrets.SAKERDESK_SOURCE_SSH_KEY }}
-          ssh-known-hosts: ${{ secrets.SAKERDESK_SOURCE_KNOWN_HOSTS }}
-          persist-credentials: false
-          path: source
-
-      # 用镜像上最新的 Xcode（macos-26 上是 26.6）；挑不到就用镜像的默认 Xcode
-      - name: Select Xcode
-        run: |
-          XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -n "$XCODE" ]; then
-            sudo xcode-select -s "$XCODE"
-          fi
-          xcodebuild -version
-
-      # 源码仓库的 rust-toolchain.toml 钉了 1.99.1：这里也要装同一个版本，
-      # 否则目标（target）装给了 stable，而 cargo 用的是 1.99.1
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
-          # 模拟器上的单元测试也要编 Rust 核心（aarch64-apple-ios-sim）
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim
-
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      # 先装 node（Debian 容器里没有 node，也没有 npm），再装 pnpm：
-      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: source/apps/desktop/package.json
-          cache: true
-          cache_dependency_path: source/apps/desktop/pnpm-lock.yaml
-
-      - name: Set version
-        run: node source/.github/scripts/set-version.mjs "$VERSION"
-
-      # 远程终端的页面用 apps/desktop/node_modules 里的 xterm.js（见 apps/ios/scripts/terminal-page.sh）：只要运行时的依赖
+      # pnpm 的版本从 apps/desktop/package.json 的 packageManager 字段读，和它保持一致；store 由它自己缓存.js（见 apps/ios/scripts/terminal-page.sh）：只要运行时的依赖
       - name: xterm.js
         working-directory: source/apps/desktop
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
@@ -976,7 +915,7 @@ jobs:
 
   release:
     name: Publish
-    needs: [prepare, windows, linux, macos, android, ios, server-linux, server-windows, docker]
+    needs: [prepare, windows, linux, macos, android, server-linux, server-windows, docker]
     if: ${{ !inputs.dry_run && !inputs.build_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
