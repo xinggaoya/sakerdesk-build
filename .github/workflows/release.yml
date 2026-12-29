@@ -585,8 +585,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ios
-          # 这里用表达式而不是 ${VERSION}：action 的 with: 不做 shell 展开
-          path: dist/SakerDesk_${{VERSION}}_ios-unsigned.ipa
+          # 用通配符：action 的 with: 不做 shell 展开，写死版本号反而不对
+          path: dist/*.ipa
           if-no-files-found: error
 
   # ───────────── 手机 ─────────────
