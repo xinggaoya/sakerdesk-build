@@ -585,7 +585,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ios
-          path: dist/SakerDesk_${VERSION}_ios-unsigned.ipa
+          # 这里用表达式而不是 ${VERSION}：action 的 with: 不做 shell 展开
+          path: dist/SakerDesk_${{VERSION}}_ios-unsigned.ipa
           if-no-files-found: error
 
   # ───────────── 手机 ─────────────
